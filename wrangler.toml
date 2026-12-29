@@ -1,0 +1,12 @@
+
+name = "azn-ai-trader"
+main = "worker/index.js"
+compatibility_date = "2026-12-29"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+APP_NAME = "AZN AI"
+EXCHANGE_NAME = "BIT24"
+TRADING_MODE = "PAPER_ONLY"
