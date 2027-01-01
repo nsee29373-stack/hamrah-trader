@@ -8,5 +8,5 @@ crons = ["*/5 * * * *"]
 
 [vars]
 APP_NAME = "AZN AI"
-EXCHANGE_NAME = "BIT24"
+EXCHANGE_NAME = "BITPIN"
 TRADING_MODE = "PAPER_ONLY"
