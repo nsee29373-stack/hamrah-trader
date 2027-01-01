@@ -1,11 +1,11 @@
 
 /**
  * AZN AI TRADER
- * Exchange: BITPIN
- * Public market data + technical analysis
- * Trading mode: PAPER_ONLY
+ * BITPIN + CLOUDFLARE D1
+ * PAPER TRADING ONLY
  *
- * No real orders, withdrawals or transfers.
+ * Initial virtual capital: 1,000,000 Toman
+ * No real exchange orders.
  */
 
 const API_BASE = "https://api.bitpin.org";
@@ -13,13 +13,18 @@ const EXCHANGE = "BITPIN";
 const MODE = "PAPER_ONLY";
 
 const TIMEFRAMES = [
-  "1m", "5m", "15m", "30m",
-  "1h", "3h", "4h", "6h", "1d", "1w"
+  "1m", "5m", "15m", "30m", "1h",
+  "3h", "4h", "6h", "1d", "1w"
 ];
 
-// --------------------------------------------------
-// JSON RESPONSE
-// --------------------------------------------------
+const INITIAL_BALANCE = 1000000;
+const MAX_TRADE_RISK = 0.01;
+const MAX_OPEN_TRADES = 3;
+const FEE_RATE = 0.001;
+
+// --------------------------------------
+// RESPONSE
+// --------------------------------------
 
 function json(data, status = 200, origin = "*") {
   return new Response(JSON.stringify(data), {
@@ -28,23 +33,83 @@ function json(data, status = 200, origin = "*") {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "access-control-allow-origin": origin,
-      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
       "access-control-allow-headers": "Content-Type"
     }
   });
 }
 
-// --------------------------------------------------
+function fail(error, message, status = 400) {
+  return { ok: false, error, message, status };
+}
+
+// --------------------------------------
+// DATABASE
+// --------------------------------------
+
+async function wallet(db) {
+  await db.prepare(`
+    INSERT OR IGNORE INTO paper_wallet
+    (id, initial_balance_toman, cash_balance_toman)
+    VALUES (1, ?, ?)
+  `).bind(INITIAL_BALANCE, INITIAL_BALANCE).run();
+
+  return await db.prepare(`
+    SELECT * FROM paper_wallet WHERE id = 1
+  `).first();
+}
+
+async function settings(db) {
+  await db.prepare(`
+    INSERT OR IGNORE INTO paper_settings (id)
+    VALUES (1)
+  `).run();
+
+  return await db.prepare(`
+    SELECT * FROM paper_settings WHERE id = 1
+  `).first();
+}
+
+async function walletSummary(db) {
+  const w = await wallet(db);
+
+  const open = await db.prepare(`
+    SELECT COUNT(*) AS count,
+           COALESCE(SUM(entry_value_toman),0) AS invested
+    FROM paper_trades
+    WHERE status = 'OPEN'
+  `).first();
+
+  const closed = await db.prepare(`
+    SELECT COUNT(*) AS count,
+           COALESCE(SUM(realized_pnl_toman),0) AS pnl
+    FROM paper_trades
+    WHERE status = 'CLOSED'
+  `).first();
+
+  return {
+    initialBalanceToman: w.initial_balance_toman,
+    cashBalanceToman: w.cash_balance_toman,
+    realizedPnlToman: w.realized_pnl_toman,
+    openTrades: open.count,
+    investedToman: open.invested,
+    closedTrades: closed.count,
+    totalRealizedPnlToman: closed.pnl,
+    equityToman:
+      w.cash_balance_toman +
+      open.invested +
+      closed.pnl
+  };
+}
+
+// --------------------------------------
 // BITPIN PUBLIC API
-// --------------------------------------------------
+// --------------------------------------
 
 async function bitpinGet(path) {
   try {
     const response = await fetch(API_BASE + path, {
-      method: "GET",
-      headers: {
-        "Accept": "application/json"
-      },
+      headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(15000)
     });
 
@@ -54,94 +119,45 @@ async function bitpinGet(path) {
       return {
         ok: false,
         status: response.status || 502,
-        error: "BITPIN_API_ERROR",
-        message: "دریافت اطلاعات از بیت‌پین ناموفق بود."
+        error: "BITPIN_API_ERROR"
       };
     }
 
-    return {
-      ok: true,
-      status: 200,
-      data: body
-    };
+    return { ok: true, data: body };
 
-  } catch (error) {
+  } catch {
     return {
       ok: false,
       status: 502,
-      error: "BITPIN_CONNECTION_ERROR",
-      message: "ارتباط با API بیت‌پین برقرار نشد."
+      error: "BITPIN_CONNECTION_ERROR"
     };
   }
 }
 
-// --------------------------------------------------
-// DATA NORMALIZATION
-// --------------------------------------------------
-
 function extractList(payload) {
   if (Array.isArray(payload)) return payload;
-
-  if (Array.isArray(payload?.results)) {
-    return payload.results;
-  }
-
-  if (Array.isArray(payload?.data)) {
-    return payload.data;
-  }
-
+  if (Array.isArray(payload?.results)) return payload.results;
+  if (Array.isArray(payload?.data)) return payload.data;
   if (Array.isArray(payload?.data?.results)) {
     return payload.data.results;
   }
-
   return [];
 }
 
-function marketSymbol(item) {
+function symbolOf(item) {
   return String(
-    item?.code ||
-    item?.symbol ||
-    item?.name ||
-    ""
+    item?.code || item?.symbol || item?.name || ""
   ).toUpperCase();
 }
 
-function candleClose(row) {
-  if (Array.isArray(row)) {
-    return Number(row[4]);
-  }
-
-  return Number(
-    row?.close ??
-    row?.c ??
-    row?.closing_price
-  );
-}
-
-function candleTime(row) {
-  if (Array.isArray(row)) {
-    return Number(row[0]);
-  }
-
-  return Number(
-    row?.time ??
-    row?.timestamp ??
-    row?.date ??
-    row?.t
-  );
-}
-
-// --------------------------------------------------
-// EMA INDICATOR
-// --------------------------------------------------
+// --------------------------------------
+// INDICATORS
+// --------------------------------------
 
 function ema(values, period) {
-  if (!Array.isArray(values) || values.length < period) {
-    return null;
-  }
+  if (values.length < period) return null;
 
   const multiplier = 2 / (period + 1);
-
   let result = values[0];
 
   for (let i = 1; i < values.length; i++) {
@@ -153,98 +169,313 @@ function ema(values, period) {
   return result;
 }
 
-// --------------------------------------------------
-// RSI INDICATOR
-// --------------------------------------------------
-
 function rsi(values, period = 14) {
-  if (!Array.isArray(values) || values.length < period + 1) {
-    return null;
-  }
+  if (values.length < period + 1) return null;
 
   let gains = 0;
   let losses = 0;
 
-  for (
-    let i = values.length - period;
-    i < values.length;
-    i++
-  ) {
+  for (let i = values.length - period; i < values.length; i++) {
     const change = values[i] - values[i - 1];
 
-    if (change > 0) {
-      gains += change;
-    } else {
-      losses += Math.abs(change);
-    }
+    if (change > 0) gains += change;
+    else losses += Math.abs(change);
   }
 
   if (losses === 0) return 100;
   if (gains === 0) return 0;
 
-  const relativeStrength = gains / losses;
-
-  return 100 - (100 / (1 + relativeStrength));
+  return 100 - 100 / (1 + gains / losses);
 }
 
-// --------------------------------------------------
-// MAIN REQUEST HANDLER
-// --------------------------------------------------
+function scoreAnalysis(closes) {
+  const fast = ema(closes.slice(-60), 9);
+  const slow = ema(closes.slice(-100), 21);
+  const strength = rsi(closes, 14);
 
-async function handle(request) {
+  if (fast === null || slow === null || strength === null) {
+    return {
+      signal: "WAIT",
+      score: 0,
+      indicators: { ema9: fast, ema21: slow, rsi14: strength }
+    };
+  }
+
+  let buy = 0;
+  let sell = 0;
+
+  if (fast > slow) buy += 40;
+  if (fast < slow) sell += 40;
+
+  if (strength >= 50 && strength <= 68) buy += 30;
+  if (strength >= 32 && strength < 50) sell += 30;
+
+  if (closes.at(-1) > fast) buy += 20;
+  if (closes.at(-1) < fast) sell += 20;
+
+  if (strength >= 45 && strength <= 60) {
+    buy += 10;
+    sell += 10;
+  }
+
+  let signal = "WAIT";
+  let score = Math.max(buy, sell);
+
+  if (buy >= 65 && buy > sell) signal = "BUY";
+  else if (sell >= 65 && sell > buy) signal = "SELL";
+  else score = Math.max(buy, sell);
+
+  return {
+    signal,
+    score: Math.min(100, score),
+    indicators: {
+      ema9: fast,
+      ema21: slow,
+      rsi14: strength
+    }
+  };
+}
+
+// --------------------------------------
+// CANDLE DATA
+// --------------------------------------
+
+async function getCandles(base, quote, resolution) {
+  const now = Math.floor(Date.now() / 1000);
+
+  const params = new URLSearchParams({
+    symbol: base + "_" + quote,
+    res: resolution,
+    from: String(now - 7 * 86400),
+    to: String(now)
+  });
+
+  const result = await bitpinGet(
+    "/api/v1/mkt/candles/?" + params.toString()
+  );
+
+  if (!result.ok) return result;
+
+  const rows = extractList(result.data);
+
+  const closes = rows.map(row => {
+    if (Array.isArray(row)) return Number(row[4]);
+
+    return Number(
+      row?.close ?? row?.c ?? row?.closing_price
+    );
+  }).filter(value => Number.isFinite(value) && value > 0);
+
+  return { ok: true, closes };
+}
+
+// --------------------------------------
+// PAPER TRADING
+// --------------------------------------
+
+async function openPaperTrade(db, body) {
+  const symbol = String(body.symbol || "").toUpperCase();
+  const quantity = Number(body.quantity);
+  const price = Number(body.price);
+  const score = Number(body.score || 0);
+
+  if (!/^[A-Z0-9]{2,15}\/(IRT|USDT)$/.test(symbol)) {
+    return fail("INVALID_SYMBOL", "نماد معاملاتی معتبر نیست.");
+  }
+
+  if (
+    !Number.isFinite(quantity) ||
+    !Number.isFinite(price) ||
+    quantity <= 0 ||
+    price <= 0
+  ) {
+    return fail("INVALID_AMOUNT", "مقدار یا قیمت معتبر نیست.");
+  }
+
+  if (!Number.isInteger(score) || score < 65 || score > 100) {
+    return fail("LOW_SCORE", "امتیاز سیگنال باید حداقل ۶۵ باشد.");
+  }
+
+  // IRT prices are Rial; internal wallet is Toman.
+  const priceToman =
+    symbol.endsWith("/IRT") ? price / 10 : price;
+
+  const value = quantity * priceToman;
+  const fee = value * FEE_RATE;
+  const total = value + fee;
+
+  const w = await wallet(db);
+  const s = await settings(db);
+
+  const openCount = await db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM paper_trades
+    WHERE status = 'OPEN'
+  `).first();
+
+  if (openCount.count >= s.max_open_trades) {
+    return fail("MAX_OPEN_TRADES", "حداکثر معاملات باز مجاز تکمیل شده است.");
+  }
+
+  const duplicate = await db.prepare(`
+    SELECT id FROM paper_trades
+    WHERE symbol = ? AND status = 'OPEN'
+  `).bind(symbol).first();
+
+  if (duplicate) {
+    return fail("DUPLICATE_TRADE", "برای این نماد معامله بازی وجود دارد.");
+  }
+
+  if (total > w.cash_balance_toman) {
+    return fail("INSUFFICIENT_BALANCE", "موجودی مجازی کافی نیست.");
+  }
+
+  const result = await db.batch([
+    db.prepare(`
+      UPDATE paper_wallet
+      SET cash_balance_toman = cash_balance_toman - ?,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = 1 AND cash_balance_toman >= ?
+    `).bind(total, total),
+
+    db.prepare(`
+      INSERT INTO paper_trades
+      (symbol, side, status, quantity, entry_price,
+       entry_value_toman, entry_fee_toman, strategy, signal_score)
+      VALUES (?, 'BUY', 'OPEN', ?, ?, ?, ?, 'EMA_RSI_SCORE', ?)
+    `).bind(
+      symbol,
+      quantity,
+      priceToman,
+      value,
+      fee,
+      score
+    )
+  ]);
+
+  return {
+    ok: true,
+    message: "معامله آزمایشی ثبت شد.",
+    symbol,
+    quantity,
+    entryPriceToman: priceToman,
+    valueToman: value,
+    feeToman: fee,
+    totalReservedToman: total,
+    realOrderSent: false
+  };
+}
+
+async function closePaperTrade(db, id, price) {
+  if (!Number.isInteger(id) || id <= 0 ||
+      !Number.isFinite(price) || price <= 0) {
+    return fail("INVALID_PARAMETERS", "شناسه یا قیمت نامعتبر است.");
+  }
+
+  const trade = await db.prepare(`
+    SELECT * FROM paper_trades
+    WHERE id = ? AND status = 'OPEN'
+  `).bind(id).first();
+
+  if (!trade) {
+    return fail("TRADE_NOT_FOUND", "معامله باز پیدا نشد.", 404);
+  }
+
+  const priceToman =
+    trade.symbol.endsWith("/IRT") ? price / 10 : price;
+
+  const proceeds = trade.quantity * priceToman;
+  const exitFee = proceeds * FEE_RATE;
+
+  const pnl =
+    proceeds -
+    exitFee -
+    trade.entry_value_toman -
+    trade.entry_fee_toman;
+
+  const returned = proceeds - exitFee;
+
+  await db.batch([
+    db.prepare(`
+      UPDATE paper_trades
+      SET status = 'CLOSED',
+          exit_price = ?,
+          exit_value_toman = ?,
+          exit_fee_toman = ?,
+          realized_pnl_toman = ?,
+          closed_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'OPEN'
+    `).bind(priceToman, proceeds, exitFee, pnl, id),
+
+    db.prepare(`
+      UPDATE paper_wallet
+      SET cash_balance_toman = cash_balance_toman + ?,
+          realized_pnl_toman = realized_pnl_toman + ?,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = 1
+    `).bind(returned, pnl)
+  ]);
+
+  return {
+    ok: true,
+    message: "معامله آزمایشی بسته شد.",
+    tradeId: id,
+    proceedsToman: proceeds,
+    exitFeeToman: exitFee,
+    realizedPnlToman: pnl,
+    realOrderSent: false
+  };
+}
+
+// --------------------------------------
+// ROUTER
+// --------------------------------------
+
+async function handle(request, env) {
   const url = new URL(request.url);
-
-  const origin =
-    request.headers.get("Origin") || "*";
+  const origin = request.headers.get("Origin") || "*";
 
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: {
         "access-control-allow-origin": origin,
-        "access-control-allow-methods": "GET, OPTIONS",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
         "access-control-allow-headers": "Content-Type"
       }
     });
   }
 
-  if (request.method !== "GET") {
-    return json({
-      ok: false,
-      error: "METHOD_NOT_ALLOWED"
-    }, 405, origin);
+  if (!["GET", "POST"].includes(request.method)) {
+    return json({ ok: false, error: "METHOD_NOT_ALLOWED" }, 405, origin);
   }
 
-  // ----------------------------------------------
-  // HEALTH
-  // ----------------------------------------------
+  const db = env.DB;
 
-  if (
-    url.pathname === "/" ||
-    url.pathname === "/health"
-  ) {
+  if (!db) {
+    return json({
+      ok: false,
+      error: "D1_NOT_CONFIGURED",
+      message: "اتصال دیتابیس D1 در Worker موجود نیست."
+    }, 500, origin);
+  }
+
+  if (url.pathname === "/" || url.pathname === "/health") {
     return json({
       ok: true,
       service: "AZN AI",
       exchange: EXCHANGE,
       mode: MODE,
-      publicMarketData: true,
-      apiKeyRequiredForMarketData: false,
+      database: "D1",
       realOrdersEnabled: false,
       withdrawalsEnabled: false,
-      transfersEnabled: false,
-      time: new Date().toISOString()
+      transfersEnabled: false
     }, 200, origin);
   }
 
-  // ----------------------------------------------
-  // CONNECTION STATUS
-  // ----------------------------------------------
-
   if (url.pathname === "/api/status") {
-    const result = await bitpinGet(
-      "/api/v1/mkt/markets/"
-    );
+    const result = await bitpinGet("/api/v1/mkt/markets/");
+    const w = await wallet(db);
 
     return json({
       ok: result.ok,
@@ -252,226 +483,138 @@ async function handle(request) {
       exchange: EXCHANGE,
       mode: MODE,
       marketDataConnected: result.ok,
-      apiKeyRequiredForMarketData: false,
-      realTrading: false,
+      databaseConnected: true,
+      initialBalanceToman: w.initial_balance_toman,
       realOrdersEnabled: false,
+      withdrawalsEnabled: false,
+      transfersEnabled: false,
       error: result.ok ? null : result.error
     }, result.ok ? 200 : result.status, origin);
   }
 
-  // ----------------------------------------------
-  // MARKETS
-  // ----------------------------------------------
+  if (url.pathname === "/api/paper/wallet" && request.method === "GET") {
+    return json({
+      ok: true,
+      mode: MODE,
+      wallet: await walletSummary(db)
+    }, 200, origin);
+  }
+
+  if (url.pathname === "/api/paper/settings" && request.method === "GET") {
+    return json({
+      ok: true,
+      settings: await settings(db)
+    }, 200, origin);
+  }
+
+  if (url.pathname === "/api/paper/trades" && request.method === "GET") {
+    const status = url.searchParams.get("status");
+    const allowed = ["OPEN", "CLOSED", "CANCELLED"];
+
+    let result;
+
+    if (allowed.includes(status)) {
+      result = await db.prepare(`
+        SELECT * FROM paper_trades
+        WHERE status = ?
+        ORDER BY id DESC LIMIT 100
+      `).bind(status).all();
+    } else {
+      result = await db.prepare(`
+        SELECT * FROM paper_trades
+        ORDER BY id DESC LIMIT 100
+      `).all();
+    }
+
+    return json({ ok: true, trades: result.results || [] }, 200, origin);
+  }
+
+  if (url.pathname === "/api/paper/open" && request.method === "POST") {
+    let body;
+
+    try {
+      body = await request.json();
+    } catch {
+      return json(fail("INVALID_JSON", "بدنه درخواست JSON معتبر نیست."), 400, origin);
+    }
+
+    const result = await openPaperTrade(db, body);
+
+    return json(result, result.ok ? 200 : result.status || 400, origin);
+  }
+
+  if (url.pathname === "/api/paper/close" && request.method === "POST") {
+    let body;
+
+    try {
+      body = await request.json();
+    } catch {
+      return json(fail("INVALID_JSON", "بدنه درخواست JSON معتبر نیست."), 400, origin);
+    }
+
+    const result = await closePaperTrade(
+      db,
+      Number(body.id),
+      Number(body.price)
+    );
+
+    return json(result, result.ok ? 200 : result.status || 400, origin);
+  }
 
   if (url.pathname === "/api/markets") {
-    const quote = (
-      url.searchParams.get("quote") || "IRT"
-    ).toUpperCase();
+    const quote = (url.searchParams.get("quote") || "IRT").toUpperCase();
 
     if (!["IRT", "USDT"].includes(quote)) {
-      return json({
-        ok: false,
-        error: "INVALID_QUOTE",
-        allowed: ["IRT", "USDT"]
-      }, 400, origin);
+      return json({ ok: false, error: "INVALID_QUOTE" }, 400, origin);
     }
 
-    const page = Math.min(
-      50,
-      Math.max(
-        1,
-        Number(url.searchParams.get("page") || 1)
-      )
-    );
+    const result = await bitpinGet("/api/v1/mkt/markets/?page=1");
 
-    const result = await bitpinGet(
-      "/api/v1/mkt/markets/?page=" + page
-    );
+    if (!result.ok) return json(result, result.status, origin);
 
-    if (!result.ok) {
-      return json(result, result.status, origin);
-    }
-
-    const allMarkets = extractList(result.data);
-
-    const markets = allMarkets.filter(item => {
-      const symbol = marketSymbol(item);
-
-      return (
-        symbol.endsWith("_" + quote) ||
-        symbol.endsWith("/" + quote)
-      );
+    const markets = extractList(result.data).filter(item => {
+      const symbol = symbolOf(item);
+      return symbol.endsWith("_" + quote) ||
+             symbol.endsWith("/" + quote);
     });
 
     return json({
       ok: true,
       exchange: EXCHANGE,
       quote,
-      page,
       count: markets.length,
       data: markets
     }, 200, origin);
   }
 
-  // ----------------------------------------------
-  // TICKERS
-  // ----------------------------------------------
+  if (url.pathname === "/api/analyze") {
+    const base = (url.searchParams.get("base") || "").toUpperCase();
+    const quote = (url.searchParams.get("quote") || "IRT").toUpperCase();
+    const resolution = url.searchParams.get("resolution") || "1h";
 
-  if (url.pathname === "/api/tickers") {
-    const result = await bitpinGet(
-      "/api/v1/mkt/tickers/"
-    );
-
-    if (!result.ok) {
-      return json(result, result.status, origin);
+    if (!/^[A-Z0-9]{2,15}$/.test(base) ||
+        !["IRT", "USDT"].includes(quote) ||
+        !TIMEFRAMES.includes(resolution)) {
+      return json({ ok: false, error: "INVALID_PARAMETERS" }, 400, origin);
     }
 
-    return json({
-      ok: true,
-      exchange: EXCHANGE,
-      data: extractList(result.data)
-    }, 200, origin);
-  }
+    const result = await getCandles(base, quote, resolution);
 
-  // ----------------------------------------------
-  // CANDLES AND ANALYSIS
-  // ----------------------------------------------
+    if (!result.ok) return json(result, result.status || 502, origin);
 
-  if (
-    url.pathname === "/api/candles" ||
-    url.pathname === "/api/analyze"
-  ) {
-    const base = (
-      url.searchParams.get("base") || ""
-    ).toUpperCase();
+    const analysis = scoreAnalysis(result.closes);
 
-    const quote = (
-      url.searchParams.get("quote") || "IRT"
-    ).toUpperCase();
-
-    const resolution =
-      url.searchParams.get("resolution") || "1h";
-
-    if (
-      !/^[A-Z0-9]{2,15}$/.test(base) ||
-      !["IRT", "USDT"].includes(quote) ||
-      !TIMEFRAMES.includes(resolution)
-    ) {
-      return json({
-        ok: false,
-        error: "INVALID_PARAMETERS",
-        required: "base, quote, resolution",
-        allowedTimeframes: TIMEFRAMES
-      }, 400, origin);
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-
-    const requestedFrom = Number(
-      url.searchParams.get("from") ||
-      (now - 7 * 86400)
-    );
-
-    const requestedTo = Number(
-      url.searchParams.get("to") || now
-    );
-
-    const from = Math.max(
-      now - 90 * 86400,
-      Math.min(now - 60, requestedFrom)
-    );
-
-    const to = Math.max(
-      from + 60,
-      Math.min(now, requestedTo)
-    );
-
-    const symbol = base + "_" + quote;
-
-    const params = new URLSearchParams({
-      symbol,
-      res: resolution,
-      from: String(from),
-      to: String(to)
-    });
-
-    const result = await bitpinGet(
-      "/api/v1/mkt/candles/?" + params.toString()
-    );
-
-    if (!result.ok) {
-      return json(result, result.status, origin);
-    }
-
-    const rows = extractList(result.data);
-
-    const candles = rows
-      .map(row => ({
-        time: candleTime(row),
-        close: candleClose(row),
-        raw: row
-      }))
-      .filter(row =>
-        Number.isFinite(row.close) &&
-        row.close > 0
-      )
-      .sort((a, b) => a.time - b.time);
-
-    if (url.pathname === "/api/candles") {
-      return json({
-        ok: true,
-        exchange: EXCHANGE,
-        symbol: base + "/" + quote,
-        resolution,
-        count: candles.length,
-        data: candles
-      }, 200, origin);
-    }
-
-    // --------------------------------------------
-    // TECHNICAL ANALYSIS
-    // --------------------------------------------
-
-    const closes = candles.map(
-      candle => candle.close
-    );
-
-    const fastEMA = ema(
-      closes.slice(-60),
-      9
-    );
-
-    const slowEMA = ema(
-      closes.slice(-100),
-      21
-    );
-
-    const strength = rsi(
-      closes,
-      14
-    );
-
-    let signal = "WAIT";
-
-    if (
-      fastEMA !== null &&
-      slowEMA !== null &&
-      strength !== null
-    ) {
-      if (
-        fastEMA > slowEMA &&
-        strength >= 45 &&
-        strength <= 72
-      ) {
-        signal = "BUY";
-      } else if (
-        fastEMA < slowEMA &&
-        strength >= 28 &&
-        strength <= 55
-      ) {
-        signal = "SELL";
-      }
-    }
+    const saved = await db.prepare(`
+      INSERT INTO paper_signals
+      (symbol, timeframe, signal, score, indicators_json)
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(
+      base + "/" + quote,
+      resolution,
+      analysis.signal,
+      analysis.score,
+      JSON.stringify(analysis.indicators)
+    ).run();
 
     return json({
       ok: true,
@@ -480,26 +623,23 @@ async function handle(request) {
       mode: MODE,
       symbol: base + "/" + quote,
       resolution,
-      candles: closes.length,
-      signal,
-      indicators: {
-        ema9: fastEMA,
-        ema21: slowEMA,
-        rsi14: strength
-      },
-      message: signal === "WAIT"
-        ? "داده یا هم‌جهتی کافی برای سیگنال وجود ندارد."
-        : "سیگنال تحلیلی آزمایشی؛ سفارش واقعی ارسال نمی‌شود.",
-      realOrdersEnabled: false,
-      withdrawalsEnabled: false,
-      transfersEnabled: false,
-      analyzedAt: new Date().toISOString()
+      candles: result.closes.length,
+      signal: analysis.signal,
+      score: analysis.score,
+      indicators: analysis.indicators,
+      signalId: saved.meta.last_row_id,
+      realOrdersEnabled: false
     }, 200, origin);
   }
 
-  // ----------------------------------------------
-  // NOT FOUND
-  // ----------------------------------------------
+  if (url.pathname === "/api/paper/signals" && request.method === "GET") {
+    const result = await db.prepare(`
+      SELECT * FROM paper_signals
+      ORDER BY id DESC LIMIT 100
+    `).all();
+
+    return json({ ok: true, signals: result.results || [] }, 200, origin);
+  }
 
   return json({
     ok: false,
@@ -508,26 +648,27 @@ async function handle(request) {
       "/health",
       "/api/status",
       "/api/markets?quote=IRT",
-      "/api/tickers",
-      "/api/candles?base=BTC&quote=IRT&resolution=1h",
-      "/api/analyze?base=BTC&quote=IRT&resolution=1h"
+      "/api/analyze?base=BTC&quote=IRT&resolution=1h",
+      "/api/paper/wallet",
+      "/api/paper/trades",
+      "/api/paper/trades?status=OPEN",
+      "/api/paper/signals",
+      "POST /api/paper/open",
+      "POST /api/paper/close"
     ]
   }, 404, origin);
 }
 
-// --------------------------------------------------
+// --------------------------------------
 // CLOUDFLARE WORKER
-// --------------------------------------------------
+// --------------------------------------
 
 export default {
   async fetch(request, env, ctx) {
     try {
-      return await handle(request);
+      return await handle(request, env);
     } catch (error) {
-      console.error(
-        "AZN AI Worker error:",
-        error?.stack || error
-      );
+      console.error("AZN AI Worker error:", error?.stack || error);
 
       return json({
         ok: false,
@@ -537,20 +678,13 @@ export default {
     }
   },
 
-  // ----------------------------------------------
-  // AUTOMATIC MARKET CHECK EVERY 5 MINUTES
-  // ----------------------------------------------
-
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
-      const result = await bitpinGet(
-        "/api/v1/mkt/markets/?page=1"
-      );
+      const result = await bitpinGet("/api/v1/mkt/markets/?page=1");
 
       console.log(JSON.stringify({
         event: "scheduled_bitpin_market_check",
         ok: result.ok,
-        status: result.status,
         timestamp: new Date().toISOString()
       }));
     })());
