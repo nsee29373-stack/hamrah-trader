@@ -1,4 +1,3 @@
-
 name = "azn-ai-trader"
 main = "worker/index.js"
 compatibility_date = "2026-12-29"
@@ -10,3 +9,8 @@ crons = ["*/5 * * * *"]
 APP_NAME = "AZN AI"
 EXCHANGE_NAME = "BITPIN"
 TRADING_MODE = "PAPER_ONLY"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "azn-ai-trader-db"
+database_id = "8b3edae0-7f74-42ba-8566-18fa8c0adc91"
